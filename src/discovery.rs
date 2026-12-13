@@ -1416,6 +1416,19 @@ fn discover_core(
             state.seed_arm32_vector_table(entry);
         }
     }
+    // A bare Cortex-M image is driven through ARM vector tables: arrays of
+    // Thumb handler pointers whose first word is the initial stack pointer in
+    // SRAM and whose second is the reset handler. An image may stack several
+    // tables relocated through VTOR: a Nordic BLE dump holds an MBR, a
+    // SoftDevice and the application, each reached only through its own. Seed
+    // every table found in an executable segment.
+    if image.info.format == "raw_firmware"
+        && image.info.architecture == "arm"
+        && image.arm32_entry_mode() == Some(ArmMode::Thumb)
+    {
+        state.seed_cortex_m_vector_tables();
+        state.seed_arm32_pointer_tables();
+    }
     // The user's starts, after every seed the image gives: callers
     // validated each one against the image (crate::function_definitions);
     // one this image does not decode is dropped here with a warning, as
@@ -1523,6 +1536,22 @@ fn discover_core(
         }
     }
     state.traverse();
+    // A raw Cortex-M image reaches some functions only through a computed call,
+    // in neither a table nor a pool. Scan the gaps left after the walk for a
+    // Thumb prologue that decodes cleanly to a return, and re-walk: each new
+    // function closes further gaps.
+    if image.info.format == "raw_firmware"
+        && image.info.architecture == "arm"
+        && image.arm32_entry_mode() == Some(ArmMode::Thumb)
+    {
+        for _ in 0..4 {
+            let gaps = unexplored(&ranges, &state.decoded);
+            if !state.seed_arm32_prologue_scan(&gaps) {
+                break;
+            }
+            state.traverse();
+        }
+    }
     if limits.max_scan_bytes > 0
         && image.info.format == "pe"
         && isa == InstructionSet::X86
@@ -2557,6 +2586,258 @@ impl Traversal<'_> {
     /// the reset vector are then instructions too, entered by exceptions,
     /// and each `LDR PC` vector's literal names its handler. Nothing is
     /// seeded unless all eight words fit and one is an `LDR PC`.
+    fn seed_cortex_m_vector_tables(&mut self) {
+        const ARM_SRAM_START: u64 = 0x2000_0000;
+        const ARM_SRAM_END: u64 = 0x2004_0000;
+        // read_mapped_bytes reads any readable segment, so a table whose first
+        // words lie in the non-executable initial-vectors segment is seen too.
+        let read_word = |image: &Image, address: u64| {
+            image
+                .read_mapped_bytes(address, 4)
+                .ok()
+                .and_then(|mapped| <[u8; 4]>::try_from(mapped.bytes.as_slice()).ok())
+                .map(|four| u64::from(u32::from_le_bytes(four)))
+        };
+        let readable = || {
+            self.image
+                .info
+                .segments
+                .iter()
+                .filter(|segment| segment.readable)
+        };
+        let Some(start) = readable().map(|segment| segment.address).min() else {
+            return;
+        };
+        let Some(end) = readable()
+            .map(|segment| segment.address.saturating_add(segment.memory_size))
+            .max()
+        else {
+            return;
+        };
+        // A table is aligned to at least 0x20, so a 0x20 step reaches every one.
+        let mut offset = (start + 0x1f) & !0x1f;
+        while offset.saturating_add(0x40) <= end {
+            let is_table = read_word(self.image, offset)
+                .is_some_and(|sp| (ARM_SRAM_START..ARM_SRAM_END).contains(&sp))
+                && read_word(self.image, offset.wrapping_add(4))
+                    .is_some_and(|reset| reset & 1 == 1 && self.is_code_address(reset & !1))
+                && (2..32)
+                    .filter_map(|slot| read_word(self.image, offset.wrapping_add(slot * 4)))
+                    .filter(|word| word & 1 == 1 && self.is_code_address(word & !1))
+                    .count()
+                    >= 6;
+            if !is_table {
+                offset = offset.wrapping_add(0x20);
+                continue;
+            }
+            // Seed from the reset vector through the table, skipping reserved
+            // (zero) slots and stopping at the first non-pointer word past the
+            // 16 system vectors, where handler bodies begin.
+            for slot in (4u64..0x200).step_by(4) {
+                if self.candidates.len() >= self.limits.max_candidates {
+                    break;
+                }
+                let Some(word) = read_word(self.image, offset.wrapping_add(slot)) else {
+                    break;
+                };
+                if word == 0 {
+                    continue;
+                }
+                let target = word & !1;
+                if word & 1 != 1 || !self.is_code_address(target) {
+                    if slot >= 0x40 {
+                        break;
+                    }
+                    continue;
+                }
+                self.candidate_in_mode(
+                    target,
+                    CandidateConfidence::Inferred,
+                    CandidateEvidence::DataPointer {
+                        slot: offset.wrapping_add(slot),
+                    },
+                    InstructionSet::Arm32(ArmMode::Thumb),
+                );
+            }
+            offset = offset.wrapping_add(0x40);
+        }
+    }
+
+    /// Whether a Thumb function prologue begins at an even code address: a
+    /// `push {..., lr}` (T1) or `push.w {..., lr}` (T2). A non-leaf function
+    /// opens this way, so the pattern marks a function entry with few false
+    /// matches in data.
+    fn thumb_entry_prologue(&self, address: u64) -> bool {
+        if address & 1 != 0 || !self.is_code_address(address) {
+            return false;
+        }
+        let Ok(mapped) = self.image.read_mapped_prefix(address, 4) else {
+            return false;
+        };
+        let bytes = &mapped.bytes;
+        if bytes.len() < 2 {
+            return false;
+        }
+        let first = u16::from_le_bytes([bytes[0], bytes[1]]);
+        // push {registers, lr}: 1011 0101 register_list.
+        if first & 0xff00 == 0xb500 {
+            return true;
+        }
+        // push.w {registers, lr}: STMDB sp! with lr (bit 14) in the list.
+        if first == 0xe92d && bytes.len() >= 4 {
+            let second = u16::from_le_bytes([bytes[2], bytes[3]]);
+            if second & 0x4000 != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Seed the targets of ARM32 function pointer tables in data: a dispatch
+    /// or callback table is a run of word-aligned Thumb code pointers. A run of
+    /// at least two consecutive ones is required so an isolated literal-pool
+    /// word is not taken, and each seeded target must open with a Thumb
+    /// prologue: on a flat image the whole span is executable, so a code
+    /// address alone does not tell a pointer from a small data integer.
+    fn seed_arm32_pointer_tables(&mut self) {
+        const MIN_RUN: usize = 2;
+        let readable = || self.image.info.segments.iter().filter(|s| s.readable);
+        let Some(start) = readable().map(|segment| segment.address).min() else {
+            return;
+        };
+        let Some(end) = readable()
+            .map(|segment| {
+                segment
+                    .address
+                    .saturating_add(segment.file_size.min(segment.memory_size))
+            })
+            .max()
+        else {
+            return;
+        };
+        let mut seeds: Vec<(u64, u64)> = Vec::new();
+        let mut run: Vec<(u64, u64)> = Vec::new();
+        let mut address = start & !3;
+        while address.saturating_add(4) <= end {
+            let Ok(mapped) = self
+                .image
+                .read_mapped_prefix(address, crate::image::MAX_MAPPED_BYTE_READ)
+            else {
+                if run.len() >= MIN_RUN {
+                    seeds.append(&mut run);
+                }
+                run.clear();
+                address = address.wrapping_add(4);
+                continue;
+            };
+            let bytes = &mapped.bytes;
+            if bytes.len() < 4 {
+                break;
+            }
+            let mut at = 0;
+            while at + 4 <= bytes.len() {
+                let word =
+                    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+                let target = u64::from(word) & !1;
+                if word & 1 == 1 && self.is_code_address(target) {
+                    run.push((address + at as u64, target));
+                } else {
+                    if run.len() >= MIN_RUN {
+                        seeds.append(&mut run);
+                    }
+                    run.clear();
+                }
+                at += 4;
+            }
+            address = address.wrapping_add(at as u64);
+        }
+        if run.len() >= MIN_RUN {
+            seeds.append(&mut run);
+        }
+        for (slot, target) in seeds {
+            if self.candidates.len() >= self.limits.max_candidates {
+                break;
+            }
+            if !self.thumb_entry_prologue(target) {
+                continue;
+            }
+            self.candidate_in_mode(
+                target,
+                CandidateConfidence::Inferred,
+                CandidateEvidence::DataPointer { slot },
+                InstructionSet::Arm32(ArmMode::Thumb),
+            );
+        }
+    }
+
+    /// Whether a Thumb run from `start` decodes cleanly to its first
+    /// unconditional transfer within a bounded window: every instruction valid,
+    /// ending at a return, an unconditional branch (a tail call) or an indirect
+    /// branch (a veneer). A compiler lays an inline literal pool only after such
+    /// a transfer, so stopping at the first one keeps the scan out of the pool,
+    /// while data decodes to an invalid instruction first and fails the run.
+    fn thumb_run_returns(&self, start: u64, end: u64) -> bool {
+        const MAX_BYTES: usize = 2048;
+        let want = (end - start).min(MAX_BYTES as u64) as usize;
+        let want = want.clamp(4, crate::image::MAX_MAPPED_BYTE_READ);
+        let Ok(bytes) = self.image.read_code(start, want) else {
+            return false;
+        };
+        let mut offset = 0;
+        while offset + 2 <= bytes.len() {
+            let instruction = InstructionDecoder::new(
+                InstructionSet::Arm32(ArmMode::Thumb),
+                &bytes[offset..],
+                start + offset as u64,
+            )
+            .decode();
+            let length = instruction.len();
+            if length == 0 || offset + length > bytes.len() {
+                return false;
+            }
+            match instruction.flow() {
+                Some(
+                    FlowControl::Return
+                    | FlowControl::UnconditionalBranch
+                    | FlowControl::IndirectBranch,
+                ) => return true,
+                _ => {}
+            }
+            offset += length;
+        }
+        false
+    }
+
+    /// Seed functions in unexplored gaps that only a computed call reaches: a
+    /// run opening with a Thumb prologue that decodes cleanly to a return. The
+    /// prologue and the clean return together keep data in the text, which a
+    /// flat image mixes with code, from being taken as a function.
+    fn seed_arm32_prologue_scan(&mut self, gaps: &[ExecutableRange]) -> bool {
+        let mut seeds: Vec<u64> = Vec::new();
+        for gap in gaps {
+            let mut cursor = (gap.start + 1) & !1;
+            while cursor + 4 <= gap.end {
+                if self.thumb_entry_prologue(cursor) && self.thumb_run_returns(cursor, gap.end) {
+                    seeds.push(cursor);
+                }
+                cursor += 2;
+            }
+        }
+        let before = self.candidates.len();
+        for target in seeds {
+            if self.candidates.len() >= self.limits.max_candidates {
+                break;
+            }
+            self.candidate_in_mode(
+                target,
+                CandidateConfidence::Inferred,
+                CandidateEvidence::ExecutableRangeStart,
+                InstructionSet::Arm32(ArmMode::Thumb),
+            );
+        }
+        self.candidates.len() != before
+    }
+
     fn seed_arm32_vector_table(&mut self, entry: u64) {
         let isa = InstructionSet::Arm32(ArmMode::Arm);
         let Some(words) = arm32_exception_vectors(self.image, entry, self.arm32_elf_core) else {
@@ -5114,5 +5395,221 @@ mod tests {
         // Four passes over the gap, each of 17 windows and the run behind
         // the padding.
         assert!(reads <= 4 * 32, "{reads} reads");
+    }
+
+    /// A raw Cortex-M image stacks several vector tables; discovery seeds the
+    /// handlers of every table, not only the one at the base, so a handler
+    /// reached solely through a relocated table is found.
+    #[test]
+    fn cortex_m_vector_table_scan_seeds_handlers_of_every_table() {
+        use crate::raw_firmware::{RawFirmwareView, ViewSegment};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let mut code = vec![0u8; 0x120];
+        let set = |code: &mut [u8], at: usize, word: u32| {
+            code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        };
+        // Table A at 0x00: initial SP in SRAM, reset handler at 0x100, and six
+        // more Thumb handler pointers to it (the table signature needs six).
+        set(&mut code, 0x00, 0x2000_1000);
+        for slot in (0x04..0x20).step_by(4) {
+            set(&mut code, slot, 0x101);
+        }
+        // Table B relocated to 0x80: its handlers point to 0x110, reached only
+        // through this table.
+        set(&mut code, 0x80, 0x2000_1000);
+        for slot in (0x84..0xa0).step_by(4) {
+            set(&mut code, slot, 0x111);
+        }
+        code[0x100..0x102].copy_from_slice(&0x4770u16.to_le_bytes()); // bx lr
+        code[0x110..0x112].copy_from_slice(&0x4770u16.to_le_bytes()); // bx lr
+        let path = std::env::temp_dir().join(format!(
+            "zword-raw-vt-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, &code).unwrap();
+        let view = RawFirmwareView {
+            version: 1,
+            parent_binary_id: "0".repeat(64),
+            label: "vt".to_owned(),
+            architecture: "arm".to_owned(),
+            entry: Some(0x100),
+            entry_mode: Some(ArmMode::Thumb),
+            base: Some(0),
+            base_state: "declared".to_owned(),
+            base_confidence: "user".to_owned(),
+            layout_state: "declared".to_owned(),
+            segments: vec![ViewSegment {
+                name: "flash".to_owned(),
+                address: 0,
+                file_offset: 0,
+                file_size: code.len() as u64,
+                memory_size: code.len() as u64,
+                executable: true,
+                writable: false,
+            }],
+        };
+        let image = Image::open_raw_firmware(&path, &view).unwrap();
+        fs::remove_file(&path).unwrap();
+        let candidates = discover(&image, DiscoveryLimits::default())
+            .candidates
+            .iter()
+            .map(|candidate| candidate.address)
+            .collect::<Vec<_>>();
+        assert!(
+            candidates.contains(&0x100),
+            "base table handler not seeded: {candidates:x?}"
+        );
+        assert!(
+            candidates.contains(&0x110),
+            "relocated table handler not seeded: {candidates:x?}"
+        );
+    }
+
+    /// A run of word-aligned Thumb code pointers in data seeds the functions
+    /// it names, each gated by a prologue: a target without one, and an
+    /// isolated pointer, are both left alone.
+    #[test]
+    fn arm32_pointer_table_seeds_prologue_targets_only() {
+        use crate::raw_firmware::{RawFirmwareView, ViewSegment};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let mut code = vec![0u8; 0x210];
+        let set = |code: &mut [u8], at: usize, word: u32| {
+            code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        };
+        let prologue = |code: &mut [u8], at: usize| {
+            code[at..at + 2].copy_from_slice(&0xb500u16.to_le_bytes()); // push {lr}
+            code[at + 2..at + 4].copy_from_slice(&0xbd00u16.to_le_bytes()); // pop {pc}
+        };
+        // A table of three consecutive pointers at 0x40 names 0x120, 0x130 and
+        // 0x200; an isolated pointer at 0x60 names 0x140. 0x120 and 0x130 open
+        // with a prologue and return. 0x200 is not a prologue (zero fill). 0x140
+        // opens with a prologue but never returns, so the gap scan leaves it to
+        // prove the run requirement by itself.
+        set(&mut code, 0x40, 0x121);
+        set(&mut code, 0x44, 0x131);
+        set(&mut code, 0x48, 0x201);
+        set(&mut code, 0x60, 0x141);
+        code[0x100..0x102].copy_from_slice(&0x4770u16.to_le_bytes()); // entry: bx lr
+        prologue(&mut code, 0x120);
+        prologue(&mut code, 0x130);
+        code[0x140..0x142].copy_from_slice(&0xb500u16.to_le_bytes()); // push {lr}, no return
+        let path = std::env::temp_dir().join(format!(
+            "zword-raw-ptr-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, &code).unwrap();
+        let view = RawFirmwareView {
+            version: 1,
+            parent_binary_id: "0".repeat(64),
+            label: "ptr".to_owned(),
+            architecture: "arm".to_owned(),
+            entry: Some(0x100),
+            entry_mode: Some(ArmMode::Thumb),
+            base: Some(0),
+            base_state: "declared".to_owned(),
+            base_confidence: "user".to_owned(),
+            layout_state: "declared".to_owned(),
+            segments: vec![ViewSegment {
+                name: "flash".to_owned(),
+                address: 0,
+                file_offset: 0,
+                file_size: code.len() as u64,
+                memory_size: code.len() as u64,
+                executable: true,
+                writable: false,
+            }],
+        };
+        let image = Image::open_raw_firmware(&path, &view).unwrap();
+        fs::remove_file(&path).unwrap();
+        let candidates = discover(&image, DiscoveryLimits::default())
+            .candidates
+            .iter()
+            .map(|candidate| candidate.address)
+            .collect::<Vec<_>>();
+        assert!(
+            candidates.contains(&0x120) && candidates.contains(&0x130),
+            "table targets not seeded: {candidates:x?}"
+        );
+        assert!(
+            !candidates.contains(&0x200),
+            "target without a prologue seeded: {candidates:x?}"
+        );
+        assert!(
+            !candidates.contains(&0x140),
+            "isolated pointer seeded: {candidates:x?}"
+        );
+    }
+
+    /// A gap that only a computed call reaches is seeded when it opens with a
+    /// Thumb prologue and runs to a return; a prologue whose run never returns
+    /// is left alone, so a prologue byte pattern in data is not taken.
+    #[test]
+    fn arm32_prologue_scan_seeds_a_returning_gap_function_only() {
+        use crate::raw_firmware::{RawFirmwareView, ViewSegment};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let mut code = vec![0u8; 0x120];
+        let hw = |code: &mut [u8], at: usize, value: u16| {
+            code[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        };
+        // A function at 0x40 reached by nothing: push {lr}; movs; pop {pc}.
+        hw(&mut code, 0x40, 0xb500);
+        hw(&mut code, 0x44, 0xbd00);
+        // A function at 0x60 that ends in a tail call: push {lr}; b.n 0x100. It
+        // never returns, but the branch is an unconditional transfer, so it is
+        // still taken as a function.
+        hw(&mut code, 0x60, 0xb500);
+        hw(&mut code, 0x62, 0xe04d); // b.n 0x100
+        // A prologue at 0x80 whose run never returns (zero fill decodes as
+        // movs through the end of the gap).
+        hw(&mut code, 0x80, 0xb500);
+        hw(&mut code, 0x100, 0x4770); // entry: bx lr, calls nothing
+        let path = std::env::temp_dir().join(format!(
+            "zword-raw-pro-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, &code).unwrap();
+        let view = RawFirmwareView {
+            version: 1,
+            parent_binary_id: "0".repeat(64),
+            label: "pro".to_owned(),
+            architecture: "arm".to_owned(),
+            entry: Some(0x100),
+            entry_mode: Some(ArmMode::Thumb),
+            base: Some(0),
+            base_state: "declared".to_owned(),
+            base_confidence: "user".to_owned(),
+            layout_state: "declared".to_owned(),
+            segments: vec![ViewSegment {
+                name: "flash".to_owned(),
+                address: 0,
+                file_offset: 0,
+                file_size: code.len() as u64,
+                memory_size: code.len() as u64,
+                executable: true,
+                writable: false,
+            }],
+        };
+        let image = Image::open_raw_firmware(&path, &view).unwrap();
+        fs::remove_file(&path).unwrap();
+        let candidates = discover(&image, DiscoveryLimits::default())
+            .candidates
+            .iter()
+            .map(|candidate| candidate.address)
+            .collect::<Vec<_>>();
+        assert!(
+            candidates.contains(&0x40),
+            "returning gap function not seeded: {candidates:x?}"
+        );
+        assert!(
+            candidates.contains(&0x60),
+            "tail-call gap function not seeded: {candidates:x?}"
+        );
+        assert!(
+            !candidates.contains(&0x80),
+            "non-returning prologue seeded: {candidates:x?}"
+        );
     }
 }
